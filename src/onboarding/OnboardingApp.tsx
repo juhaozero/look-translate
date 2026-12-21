@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { HotkeyStatus } from "../shared/types";
+import appIcon from "../assets/app-icon.svg";
 import "./onboarding.css";
 
 const STEPS = 4;
@@ -40,6 +42,21 @@ export function OnboardingApp() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("onboarding-opened", () => {
+      setStep(0);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch(console.error);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   async function dismiss() {
@@ -93,9 +110,13 @@ export function OnboardingApp() {
     <div className="onboarding">
       <header className="onboarding-top">
         <div className="onboarding-brand">
-          <span className="onboarding-mark" aria-hidden="true">
-            文
-          </span>
+          <img
+            className="onboarding-mark"
+            src={appIcon}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+          />
           <div>
             <p className="onboarding-eyebrow">Look Translate</p>
             <h1>快速上手</h1>

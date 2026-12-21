@@ -18,6 +18,7 @@
   --popup-control-radius: var(--app-radius-control);
   --popup-shadow: var(--app-shadow);
   --popup-transition: var(--app-transition);
+  --popup-collapse-height: 112px;
 }
 
 /* Transparent window corners and a small gutter for the soft CSS shadow. */
@@ -110,6 +111,23 @@ html[data-window="popup"] #root { padding: 8px; }
   color: var(--popup-muted);
 }
 
+.popup-lang-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.popup-lang-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 .popup-lang select,
 .popup-btn {
   min-height: 34px;
@@ -194,6 +212,11 @@ html[data-window="popup"] #root { padding: 8px; }
   margin-bottom: 12px;
 }
 
+.popup-block-head.is-collapsible {
+  cursor: pointer;
+  user-select: none;
+}
+
 .popup-block-head h2 {
   margin: 0;
   color: var(--popup-muted);
@@ -245,8 +268,6 @@ html[data-window="popup"] #root { padding: 8px; }
   color: var(--popup-muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 120px;
-  overflow: auto;
 }
 
 .popup-result {
@@ -255,7 +276,7 @@ html[data-window="popup"] #root { padding: 8px; }
   box-shadow: none;
 }
 
-.popup-result > p {
+.popup-result > .popup-result-text {
   margin: 0;
   color: var(--popup-text);
   font-size: 16px;
@@ -265,11 +286,42 @@ html[data-window="popup"] #root { padding: 8px; }
   overflow-wrap: anywhere;
 }
 
+.popup-result > .popup-result-text.is-collapsed {
+  max-height: var(--popup-collapse-height);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+}
+
 .popup-btn-copy {
   min-height: 26px;
   padding: 3px 9px;
   color: var(--popup-accent);
   font-size: 11px;
+}
+
+.popup-btn-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 9px;
+  color: var(--popup-muted);
+  font-size: 11px;
+}
+
+.popup-btn-toggle::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  transition: transform var(--popup-transition);
+}
+
+.popup-btn-toggle.is-expanded::after {
+  transform: translateY(1px) rotate(-135deg);
 }
 
 .popup-result.is-error, .popup-translate-error {
@@ -282,6 +334,28 @@ html[data-window="popup"] #root { padding: 8px; }
 .popup-result.is-loading { border-color: var(--popup-border); box-shadow: none; }
 .popup-dict { background: var(--popup-surface); }
 .popup-dict p { color: var(--popup-text); max-height: none; }
+.popup-source p.is-collapsed,
+.popup-dict p.is-collapsed {
+  max-height: var(--popup-collapse-height);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+}
+
+.popup-results-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--popup-muted);
+  font-size: 12px;
+}
+
+.popup-results-tools .popup-btn-toggle {
+  min-height: 24px;
+  padding: 2px 8px;
+}
 
 .popup-skeleton-lines { display: flex; flex-direction: column; gap: 10px; padding: 6px 0; }
 .popup-skeleton-lines span { display: block; height: 11px; border-radius: 4px; background: var(--popup-skeleton); }
@@ -301,8 +375,20 @@ html[data-window="popup"] #root { padding: 8px; }
 .popup-empty p { margin: 0; font-size: 14px; font-weight: 600; }
 .popup-empty span { color: var(--popup-muted); font-size: 12px; line-height: 1.7; }
 .popup-error { margin: 0 0 12px; }
+.popup-warning {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--popup-border);
+  border-radius: var(--popup-control-radius);
+  background: var(--popup-panel);
+  color: var(--app-warning);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .popup-translate-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px 16px; border: 1px solid var(--popup-error-border); border-radius: var(--popup-content-radius); }
 .popup-translate-error .popup-error { margin: 0; }
+.popup-translate-error.is-compact { flex-direction: row; align-items: center; justify-content: flex-end; padding: 10px 14px; }
 
 .popup-input-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; color: var(--popup-muted); font-size: 12px; }
 .popup-input-form textarea {

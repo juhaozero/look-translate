@@ -60,6 +60,11 @@ impl OcrSessionState {
         self.inner.lock().ok().and_then(|mut guard| guard.take())
     }
 
+    /// Borrow the current session without consuming it (keeps retries possible).
+    pub fn with_session<T>(&self, f: impl FnOnce(&OcrSession) -> T) -> Option<T> {
+        self.inner.lock().ok().and_then(|guard| guard.as_ref().map(f))
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;

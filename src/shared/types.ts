@@ -30,6 +30,7 @@ export type CapturePayload = {
   text: string;
   empty: boolean;
   error?: string | null;
+  warning?: string | null;
   /** `clipboard` | `ocr` */
   source?: string;
   capturedAtMs: number;

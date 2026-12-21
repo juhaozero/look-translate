@@ -135,7 +135,7 @@ look-translate/
 ## 词典（MDict）
 
 - 仅短词：≤30 字符 **且** ≤3 token，且无换行
-- 配置 `dictionary.paths` 只查**第一本**；可为 `.mdx` 文件或含 `.mdx` 的目录
+- 配置 `dictionary.paths` 按列表顺序依次查询并 fallback；可为 `.mdx` 文件或含 `.mdx` 的目录
 - **相对路径**相对安装目录旁 `data/`（推荐内置路径：`dicts/ecdict.mdx`）
 - 设置页可一键下载 ECDICT（`ecdict-mdx-headless-28.zip`）到 `data/dicts/ecdict.mdx`，**不进安装包**
 - `mdict-rs` 解析；释义 HTML → 纯文本；不加载 `.mdd`

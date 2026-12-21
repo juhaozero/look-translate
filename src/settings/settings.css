@@ -157,6 +157,17 @@
   color: var(--app-warning);
 }
 
+.settings-inline-retry {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .settings-main-actions {
   display: flex;
   gap: 8px;

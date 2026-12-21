@@ -202,14 +202,6 @@ pub fn build_http_client(follow_system_proxy: bool) -> Result<reqwest::Client, S
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-pub async fn translate_with_config(
-    config: &AppConfig,
-    req: TranslationRequest,
-) -> Result<TranslationResult, String> {
-    let engine_id = config.engine.active.trim();
-    translate_with_engine(config, engine_id, req).await
-}
-
 pub async fn translate_with_engine(
     config: &AppConfig,
     engine_id: &str,

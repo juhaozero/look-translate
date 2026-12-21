@@ -149,6 +149,9 @@ export function formatHotkeyEvent(event: KeyboardEvent): string | null {
   if (!key) {
     return null;
   }
+  if (!event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    return null;
+  }
 
   const parts: string[] = [];
   if (event.ctrlKey) {

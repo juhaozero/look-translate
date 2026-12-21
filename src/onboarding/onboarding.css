@@ -28,16 +28,12 @@ html[data-window="onboarding"] #root {
 }
 
 .onboarding-mark {
-  display: grid;
-  place-items: center;
+  display: block;
+  flex-shrink: 0;
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: linear-gradient(135deg, #12b886, #228be6);
-  color: #fff;
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1;
+  box-shadow: var(--app-shadow);
 }
 
 .onboarding-eyebrow {

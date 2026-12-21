@@ -43,6 +43,8 @@ pub fn open_input_popup(app: &AppHandle) -> Result<(), String> {
 }
 
 fn show_window(window: &WebviewWindow) -> Result<(), String> {
+    // `show` only flips visibility and `set_focus` skips minimized windows.
+    let _ = window.unminimize();
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
@@ -73,7 +75,9 @@ pub fn open_onboarding(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("onboarding")
         .ok_or_else(|| "onboarding window not found".to_string())?;
     let _ = window.center();
-    show_window(&window)
+    show_window(&window)?;
+    let _ = app.emit("onboarding-opened", ());
+    Ok(())
 }
 
 pub fn hide_onboarding(app: &AppHandle) -> Result<(), String> {
@@ -88,7 +92,11 @@ pub fn complete_onboarding(app: &AppHandle) -> Result<(), String> {
     use crate::config::{save_to_path, ConfigState};
 
     let state = app.state::<ConfigState>();
-    {
+    let updated = {
+        let _mutation = state
+            .mutation
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
         let mut guard = state
             .config
             .write()
@@ -96,7 +104,13 @@ pub fn complete_onboarding(app: &AppHandle) -> Result<(), String> {
         if !guard.general.onboarding_done {
             guard.general.onboarding_done = true;
             save_to_path(&state.paths.config_path, &guard)?;
+            Some(guard.clone())
+        } else {
+            None
         }
+    };
+    if let Some(config) = updated {
+        let _ = app.emit("config-updated", &config);
     }
     hide_onboarding(app)
 }

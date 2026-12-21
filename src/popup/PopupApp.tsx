@@ -1,10 +1,207 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppConfig, CapturePayload, TranslationPayload } from "../shared/types";
+import type {
+  AppConfig,
+  CapturePayload,
+  EngineTranslationResult,
+  TranslationPayload,
+} from "../shared/types";
 import { TARGET_LANGS, normalizeLangCode, resolveEngineLabel } from "../shared/options";
 import { EngineIcon } from "../shared/EngineIcon";
+import {
+  areAllLongResultsExpanded,
+  findLongResultEngines,
+  resolveSourceView,
+  shouldCollapseText,
+  toggleAllLongResultsExpanded,
+  toggleEngineResultExpanded,
+} from "./popupState";
 import "./popup.css";
+
+const DEFAULT_COLLAPSED_RESULT_MAX_HEIGHT = 112;
+
+function collapsedResultMaxHeight(): number {
+  if (typeof window === "undefined") {
+    return DEFAULT_COLLAPSED_RESULT_MAX_HEIGHT;
+  }
+  const raw = window
+    .getComputedStyle(document.documentElement)
+    .getPropertyValue("--popup-collapse-height");
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_COLLAPSED_RESULT_MAX_HEIGHT;
+}
+
+function useOverflowingText(text: string) {
+  const [element, setElement] = useState<HTMLParagraphElement | null>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  const textRef = useCallback((node: HTMLParagraphElement | null) => {
+    setElement(node);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!element) {
+      setOverflowing(false);
+      return;
+    }
+    const measure = () => {
+      setOverflowing(
+        shouldCollapseText(element.scrollHeight, collapsedResultMaxHeight()),
+      );
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(measure)
+        : null;
+    observer?.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [element, text]);
+
+  return { textRef, overflowing };
+}
+
+type EngineResultCardProps = {
+  item: EngineTranslationResult;
+  copied: boolean;
+  copyFailed: boolean;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onCopy: () => void;
+  onOverflowChange: (overflowing: boolean) => void;
+};
+
+function EngineResultCard({
+  item,
+  copied,
+  copyFailed,
+  expanded,
+  onToggleExpand,
+  onCopy,
+  onOverflowChange,
+}: EngineResultCardProps) {
+  const text = item.text ?? "";
+  const isOk = item.status === "ok" && Boolean(item.text);
+  const { textRef, overflowing } = useOverflowingText(text);
+  const contentId = useId();
+  const onOverflowChangeRef = useRef(onOverflowChange);
+  onOverflowChangeRef.current = onOverflowChange;
+
+  useLayoutEffect(() => {
+    onOverflowChangeRef.current(overflowing);
+  }, [overflowing, text]);
+
+  const collapsed = overflowing && !expanded;
+
+  return (
+    <section
+      className={
+        item.status === "error"
+          ? "popup-block popup-result is-error"
+          : item.status === "loading"
+            ? "popup-block popup-result is-loading"
+            : "popup-block popup-result"
+      }
+      aria-busy={item.status === "loading" ? true : undefined}
+    >
+      <div
+        className={
+          overflowing
+            ? "popup-block-head is-collapsible"
+            : "popup-block-head"
+        }
+        onClick={overflowing ? onToggleExpand : undefined}
+        title={overflowing ? (expanded ? "收起译文" : "展开译文") : undefined}
+      >
+        <h2 className="popup-engine-name">
+          <EngineIcon engine={item.engine} size="sm" />
+          <span>{resolveEngineLabel(item.engine)}</span>
+        </h2>
+        <div className="popup-meta">
+          {item.detectedSourceLang ? (
+            <span className="popup-chip">检测 {item.detectedSourceLang}</span>
+          ) : null}
+          {item.cached ? <span className="popup-chip is-soft">缓存</span> : null}
+          {item.status === "loading" ? (
+            <span className="popup-chip is-loading">
+              <span className="popup-spinner" aria-hidden="true" />
+              翻译中
+            </span>
+          ) : null}
+          {item.status === "error" ? (
+            <span className="popup-chip is-error">失败</span>
+          ) : null}
+          {isOk && collapsed ? (
+            <span className="popup-chip is-soft">
+              {text.length} 字 · {text.split(/\r?\n/).length} 行
+            </span>
+          ) : null}
+          {isOk && overflowing ? (
+            <button
+              type="button"
+              className={
+                expanded
+                  ? "popup-btn popup-btn-toggle is-expanded"
+                  : "popup-btn popup-btn-toggle"
+              }
+              aria-expanded={expanded}
+              aria-controls={contentId}
+              title={expanded ? "收起译文" : "展开译文"}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleExpand();
+              }}
+            >
+              {expanded ? "收起" : "展开"}
+            </button>
+          ) : null}
+          {isOk ? (
+            <button
+              type="button"
+              className="popup-btn popup-btn-copy"
+              aria-label={`复制 ${resolveEngineLabel(item.engine)} 译文`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onCopy();
+              }}
+            >
+              {copied ? "已复制" : copyFailed ? "复制失败" : "复制"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {isOk ? (
+        <p
+          ref={textRef}
+          id={contentId}
+          className={
+            collapsed
+              ? "popup-result-text is-collapsed"
+              : "popup-result-text"
+          }
+        >
+          {text}
+        </p>
+      ) : item.status === "loading" ? (
+        <div className="popup-skeleton-lines" aria-label="翻译中">
+          <span />
+          <span />
+          <span />
+        </div>
+      ) : (
+        <p className="popup-result-error">
+          {item.error || "翻译失败"}
+        </p>
+      )}
+    </section>
+  );
+}
 
 export function PopupApp() {
   const [capture, setCapture] = useState<CapturePayload | null>(null);
@@ -24,8 +221,16 @@ export function PopupApp() {
   const expectedTextRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [copiedEngine, setCopiedEngine] = useState<string | null>(null);
+  const [expandedResults, setExpandedResults] = useState<Record<string, string>>({});
+  const [overflowingResults, setOverflowingResults] = useState<Record<string, string>>({});
+  const [expandedSourceText, setExpandedSourceText] = useState<string | null>(null);
+  const [expandedDictionaryText, setExpandedDictionaryText] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const dictionaryText = translation?.dictionaryText ?? "";
+  const dictionaryExpanded = expandedDictionaryText === dictionaryText;
+  const { textRef: dictionaryTextRef, overflowing: dictionaryOverflowing } =
+    useOverflowingText(dictionaryText);
 
   useEffect(() => {
     invoke<AppConfig>("get_config")
@@ -137,6 +342,9 @@ export function PopupApp() {
     : capture && !capture.empty
       ? capture.text
       : translation?.sourceText;
+  const sourceExpanded = expandedSourceText === sourceText;
+  const { textRef: sourceTextRef, overflowing: sourceOverflowing } =
+    useOverflowingText(sourceText ?? "");
   const canTranslate = inputMode || Boolean(sourceText && sourceText.trim());
   const engineResults = translation?.results ?? [];
   const isOcr = capture?.source === "ocr";
@@ -146,6 +354,16 @@ export function PopupApp() {
       (translation?.status === "loading" ||
         engineResults.some((item) => item.status === "loading")));
   const showEngineResults = !captureFailed && engineResults.length > 0;
+  const sourceView = resolveSourceView(inputMode, sourceText);
+  const longResultEngines = findLongResultEngines(
+    engineResults,
+    overflowingResults,
+  );
+  const allLongResultsExpanded = areAllLongResultsExpanded(
+    longResultEngines,
+    expandedResults,
+    overflowingResults,
+  );
 
   // Keep the original text and first result in view while engines finish.
   useEffect(() => {
@@ -210,6 +428,39 @@ export function PopupApp() {
     await runTranslate(next, sourceText);
   }
 
+  function toggleEngineResult(engineId: string, text: string) {
+    setExpandedResults((previous) =>
+      toggleEngineResultExpanded(previous, engineId, text),
+    );
+  }
+
+  function toggleAllLongResults(expand: boolean) {
+    setExpandedResults((previous) =>
+      toggleAllLongResultsExpanded(
+        previous,
+        longResultEngines,
+        overflowingResults,
+        expand,
+      ),
+    );
+  }
+
+  const handleResultOverflow = useCallback(
+    (engineId: string, text: string, overflowing: boolean) => {
+      setOverflowingResults((previous) => {
+        if (!overflowing) {
+          if (!(engineId in previous)) return previous;
+          const next = { ...previous };
+          delete next[engineId];
+          return next;
+        }
+        if (previous[engineId] === text) return previous;
+        return { ...previous, [engineId]: text };
+      });
+    },
+    [],
+  );
+
   async function copyEngineText(engineId: string, text: string) {
     if (!text.trim()) {
       return;
@@ -264,13 +515,20 @@ export function PopupApp() {
 
       <div className="popup-toolbar">
         <label className="popup-lang">
-          <span>目标语</span>
+          <span className="popup-lang-head">
+            <span>目标语</span>
+            {inputMode && inputTarget === "auto" ? (
+              <span className="popup-lang-hint">
+                自动：中英互译，其他语言用默认目标
+              </span>
+            ) : null}
+          </span>
           <select
             value={inputMode ? inputTarget : targetLang}
             disabled={!canTranslate || (!inputMode && isLoading)}
             onChange={(event) => void onTargetLangChange(event.target.value)}
           >
-            {inputMode ? <option value="auto">中英自动互译 / 默认语言</option> : null}
+            {inputMode ? <option value="auto">自动互译</option> : null}
             {TARGET_LANGS.map((lang) => (
               <option key={lang.value} value={lang.value}>
                 {lang.label}
@@ -334,98 +592,133 @@ export function PopupApp() {
             {capture.error}
           </p>
         ) : null}
+        {capture?.warning ? (
+          <p className="popup-warning" role="status">
+            {capture.warning}
+          </p>
+        ) : null}
 
-        {sourceText ? (
-          <section className="popup-block popup-source">
-            <div className="popup-block-head">
-              <h2>原文</h2>
-            </div>
-            <p>{sourceText}</p>
-          </section>
-        ) : !inputMode ? (
+        {sourceView === "source" && sourceText ? (
+            <section className="popup-block popup-source">
+              <div
+                className={
+                  sourceOverflowing
+                    ? "popup-block-head is-collapsible"
+                    : "popup-block-head"
+                }
+                onClick={
+                  sourceOverflowing
+                    ? () =>
+                        setExpandedSourceText(
+                          sourceExpanded ? null : sourceText ?? "",
+                        )
+                    : undefined
+                }
+                title={
+                  sourceOverflowing
+                    ? sourceExpanded
+                      ? "收起原文"
+                      : "展开原文"
+                    : undefined
+                }
+              >
+                <h2>原文</h2>
+                {sourceOverflowing ? (
+                  <div className="popup-meta">
+                    <button
+                      type="button"
+                      className={
+                        sourceExpanded
+                          ? "popup-btn popup-btn-toggle is-expanded"
+                          : "popup-btn popup-btn-toggle"
+                      }
+                      aria-expanded={sourceExpanded}
+                      aria-controls="popup-source-text"
+                      title={sourceExpanded ? "收起原文" : "展开原文"}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setExpandedSourceText(
+                          sourceExpanded ? null : sourceText ?? "",
+                        );
+                      }}
+                    >
+                      {sourceExpanded ? "收起" : "展开"}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              <p
+                ref={sourceTextRef}
+                id="popup-source-text"
+                className={
+                  sourceOverflowing && !sourceExpanded
+                    ? "is-collapsed"
+                    : undefined
+                }
+              >
+                {sourceText}
+              </p>
+            </section>
+        ) : sourceView === "empty" ? (
           <div className="popup-empty">
             <p>选中文本后按划词热键</p>
             <span>或将指针移到文字上按 OCR 热键。Esc / 点外部可关闭。</span>
           </div>
         ) : null}
 
+        {showEngineResults && longResultEngines.length > 1 ? (
+          <div className="popup-results-tools">
+            <span>{longResultEngines.length} 个长结果</span>
+            <button
+              type="button"
+              className={
+                allLongResultsExpanded
+                  ? "popup-btn popup-btn-toggle is-expanded"
+                  : "popup-btn popup-btn-toggle"
+              }
+              aria-expanded={allLongResultsExpanded}
+              onClick={() => toggleAllLongResults(!allLongResultsExpanded)}
+            >
+              {allLongResultsExpanded ? "全部收起" : "全部展开"}
+            </button>
+          </div>
+        ) : null}
+
         {showEngineResults
           ? engineResults.map((item) => {
               const copyKey = item.engine;
-              const copied = copiedEngine === copyKey;
-              const copyFailed = copiedEngine === `error:${copyKey}`;
+              const text = item.text ?? "";
               return (
-                <section
+                <EngineResultCard
                   key={item.engine}
-                  className={
-                    item.status === "error"
-                      ? "popup-block popup-result is-error"
-                      : item.status === "loading"
-                        ? "popup-block popup-result is-loading"
-                        : "popup-block popup-result"
+                  item={item}
+                  copied={copiedEngine === copyKey}
+                  copyFailed={copiedEngine === `error:${copyKey}`}
+                  expanded={expandedResults[copyKey] === text}
+                  onToggleExpand={() =>
+                    toggleEngineResult(copyKey, text)
                   }
-                  aria-busy={item.status === "loading" ? true : undefined}
-                >
-                  <div className="popup-block-head">
-                    <h2 className="popup-engine-name">
-                        <EngineIcon engine={item.engine} size="sm" />
-                        <span>
-                          {resolveEngineLabel(item.engine)}
-                        </span>
-                    </h2>
-                    <div className="popup-meta">
-                      {item.detectedSourceLang ? (
-                        <span className="popup-chip">
-                          检测 {item.detectedSourceLang}
-                        </span>
-                      ) : null}
-                      {item.cached ? (
-                        <span className="popup-chip is-soft">缓存</span>
-                      ) : null}
-                      {item.status === "loading" ? (
-                        <span className="popup-chip is-loading">
-                          <span className="popup-spinner" aria-hidden="true" />
-                          翻译中
-                        </span>
-                      ) : null}
-                      {item.status === "error" ? (
-                        <span className="popup-chip is-error">失败</span>
-                      ) : null}
-                      {item.status === "ok" && item.text ? (
-                        <button
-                          type="button"
-                          className="popup-btn popup-btn-copy"
-                          aria-label={`复制 ${resolveEngineLabel(item.engine)} 译文`}
-                          onClick={() => void copyEngineText(item.engine, item.text ?? "")}
-                        >
-                          {copied ? "已复制" : copyFailed ? "复制失败" : "复制"}
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                  {item.status === "ok" && item.text ? (
-                    <p>{item.text}</p>
-                  ) : item.status === "loading" ? (
-                    <div className="popup-skeleton-lines" aria-label="翻译中">
-                      <span />
-                      <span />
-                      <span />
-                    </div>
-                  ) : (
-                    <p className="popup-result-error">
-                      {item.error || "翻译失败"}
-                    </p>
-                  )}
-                </section>
+                  onCopy={() => void copyEngineText(copyKey, text)}
+                  onOverflowChange={(overflowing) =>
+                    handleResultOverflow(copyKey, text, overflowing)
+                  }
+                />
               );
             })
           : null}
 
-        {translation?.status === "error" &&
-        translation.error &&
-        engineResults.length === 0 ? (
-          <div className="popup-translate-error" role="alert">
-            <p className="popup-error">{translation.error}</p>
+        {translation?.status === "error" && translation.error ? (
+          <div
+            className={
+              engineResults.length === 0
+                ? "popup-translate-error"
+                : "popup-translate-error is-compact"
+            }
+            role="alert"
+          >
+            {engineResults.length === 0 ? (
+              <p className="popup-error">{translation.error}</p>
+            ) : null}
             <button
               type="button"
               className="popup-btn"
@@ -438,15 +731,71 @@ export function PopupApp() {
 
         {translation?.dictionaryText && !captureFailed ? (
           <section className="popup-block popup-dict">
-            <div className="popup-block-head">
+            <div
+              className={
+                dictionaryOverflowing
+                  ? "popup-block-head is-collapsible"
+                  : "popup-block-head"
+              }
+              onClick={
+                dictionaryOverflowing
+                  ? () =>
+                      setExpandedDictionaryText(
+                        dictionaryExpanded
+                          ? null
+                          : translation.dictionaryText ?? "",
+                      )
+                  : undefined
+              }
+              title={
+                dictionaryOverflowing
+                  ? dictionaryExpanded
+                    ? "收起释义"
+                    : "展开释义"
+                  : undefined
+              }
+            >
               <h2>词典</h2>
-              {translation.dictionarySource ? (
-                <span className="popup-chip is-soft">
-                  {translation.dictionarySource}
-                </span>
-              ) : null}
+              <div className="popup-meta">
+                {translation.dictionarySource ? (
+                  <span className="popup-chip is-soft">
+                    {translation.dictionarySource}
+                  </span>
+                ) : null}
+                {dictionaryOverflowing ? (
+                  <button
+                    type="button"
+                    className={
+                      dictionaryExpanded
+                        ? "popup-btn popup-btn-toggle is-expanded"
+                        : "popup-btn popup-btn-toggle"
+                    }
+                    aria-expanded={dictionaryExpanded}
+                    aria-controls="popup-dict-text"
+                    title={dictionaryExpanded ? "收起释义" : "展开释义"}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setExpandedDictionaryText(
+                        dictionaryExpanded ? null : translation.dictionaryText ?? "",
+                      );
+                    }}
+                  >
+                    {dictionaryExpanded ? "收起" : "展开"}
+                  </button>
+                ) : null}
+              </div>
             </div>
-            <p>{translation.dictionaryText}</p>
+            <p
+              ref={dictionaryTextRef}
+              id="popup-dict-text"
+              className={
+                dictionaryOverflowing && !dictionaryExpanded
+                  ? "popup-dict-text is-collapsed"
+                  : "popup-dict-text"
+              }
+            >
+              {translation.dictionaryText}
+            </p>
           </section>
         ) : null}
       </div>

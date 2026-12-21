@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppConfig;
 use crate::lang::{from_microsoft_lang, to_microsoft_lang};
 
 use super::{credentials::BuiltinCredentials, TranslationRequest, TranslationResult, Translator};
@@ -32,9 +31,6 @@ impl MicrosoftTranslator {
         })
     }
 
-    pub fn from_config(config: &AppConfig, client: Client) -> Result<Self, String> {
-        Self::from_credentials(&BuiltinCredentials::from_engine_config(&config.engine), client)
-    }
 }
 
 #[async_trait]

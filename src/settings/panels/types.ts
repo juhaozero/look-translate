@@ -41,8 +41,10 @@ export type DictionaryPanelProps = {
   setConfig: Dispatch<SetStateAction<AppConfig>>;
   paths: AppPaths | null;
   installingDict: boolean;
+  dictInstallProgress: { downloaded: number; total: number | null } | null;
   loading: boolean;
   onInstallRecommendedDict: () => void;
+  onCancelInstallRecommendedDict: () => void;
   onPickDictionaryFile: () => void;
   onPickDictionaryFolder: () => void;
 };
@@ -53,5 +55,6 @@ export type AboutPanelProps = {
   onOpenExternalUrl: (url: string) => void;
   onOpenLogDir: () => void;
   onOpenConfigFile: () => void;
+  onReloadConfig: () => void;
   onOpenDataDir: () => void;
 };

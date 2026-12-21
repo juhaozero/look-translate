@@ -7,7 +7,6 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::AppConfig;
 use crate::lang::{from_youdao_lang, normalize_lang_code, to_youdao_lang};
 
 use super::{credentials::BuiltinCredentials, TranslationRequest, TranslationResult, Translator};
@@ -37,9 +36,6 @@ impl YoudaoTranslator {
         })
     }
 
-    pub fn from_config(config: &AppConfig, client: Client) -> Result<Self, String> {
-        Self::from_credentials(&BuiltinCredentials::from_engine_config(&config.engine), client)
-    }
 }
 
 #[async_trait]

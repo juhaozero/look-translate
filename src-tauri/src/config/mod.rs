@@ -1,8 +1,9 @@
 //! Portable config under install-dir `data/`.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,13 +38,19 @@ pub struct ConfigPaths {
 pub struct ConfigState {
     pub paths: ConfigPaths,
     pub config: RwLock<AppConfig>,
+    /// Serializes config mutations (save / reload / tray toggle / dictionary install).
+    pub mutation: Mutex<()>,
+    /// One-shot notice shown by the settings window (e.g. corrupt config recovery).
+    pub startup_notice: Mutex<Option<String>>,
 }
 
 impl ConfigState {
-    pub fn new(paths: ConfigPaths, config: AppConfig) -> Self {
+    pub fn with_notice(paths: ConfigPaths, config: AppConfig, notice: Option<String>) -> Self {
         Self {
             paths,
             config: RwLock::new(config),
+            mutation: Mutex::new(()),
+            startup_notice: Mutex::new(notice),
         }
     }
 }
@@ -240,16 +247,75 @@ pub fn ensure_data_dir(paths: &ConfigPaths) -> Result<(), String> {
         .map_err(|e| format!("create data dir {}: {e}", paths.data_dir.display()))
 }
 
+#[cfg(test)]
 pub fn load_or_init(paths: &ConfigPaths) -> Result<AppConfig, String> {
+    load_or_init_with_recovery(paths).map(|(config, _)| config)
+}
+
+pub fn load_or_init_with_recovery(
+    paths: &ConfigPaths,
+) -> Result<(AppConfig, Option<String>), String> {
     ensure_data_dir(paths)?;
     if paths.config_path.exists() {
-        load_from_path(&paths.config_path)
+        match load_from_path(&paths.config_path) {
+            Ok(config) => Ok((config, None)),
+            Err(err) => recover_corrupt_config(paths, err).map(|(config, notice)| {
+                (config, Some(notice))
+            }),
+        }
     } else {
         let mut config = AppConfig::default();
         // Fresh install: show first-run welcome once.
         config.general.onboarding_done = false;
         save_to_path(&paths.config_path, &config)?;
-        Ok(config)
+        Ok((config, None))
+    }
+}
+
+fn recover_corrupt_config(
+    paths: &ConfigPaths,
+    load_error: String,
+) -> Result<(AppConfig, String), String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let backup_path = paths.data_dir.join(format!("config.toml.corrupt-{nanos}"));
+    let backup_result = fs::rename(&paths.config_path, &backup_path);
+    let config = AppConfig::default();
+    let save_result = save_to_path(&paths.config_path, &config);
+
+    let backup_desc = match &backup_result {
+        Ok(()) => format!("已备份为 {}", backup_path.display()),
+        Err(err) => format!("备份原文件失败: {err}"),
+    };
+    let save_desc = match &save_result {
+        Ok(()) => "已写入默认配置".to_string(),
+        Err(err) => format!("写入默认配置失败: {err}"),
+    };
+    let notice = format!(
+        "配置文件读取失败（{load_error}），{backup_desc}，{save_desc}。"
+    );
+    append_recovery_log(paths, &notice);
+    eprintln!("[look-translate] {notice}");
+    Ok((config, notice))
+}
+
+fn append_recovery_log(paths: &ConfigPaths, message: &str) {
+    let log_dir = paths.data_dir.join("logs");
+    if fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("config-recovery.log"))
+    {
+        let _ = writeln!(
+            file,
+            "{:?} {message}",
+            std::time::SystemTime::now()
+        );
     }
 }
 
@@ -265,18 +331,54 @@ pub fn save_to_path(path: &Path, config: &AppConfig) -> Result<(), String> {
             .map_err(|e| format!("create config parent {}: {e}", parent.display()))?;
     }
     let raw = serialize_config(config)?;
-    fs::write(path, raw).map_err(|e| format!("write config {}: {e}", path.display()))
+    let tmp_path = atomic_temp_path(path);
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create config temp {}: {e}", tmp_path.display()))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|e| format!("write config temp {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync config temp {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("replace config {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+fn atomic_temp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_file_name(format!(
+        ".{file_name}.{}.{nanos}.tmp",
+        std::process::id()
+    ))
+}
+
+pub fn normalize_config(mut config: AppConfig) -> AppConfig {
+    normalize_config_langs(&mut config);
+    config
 }
 
 pub fn parse_config(raw: &str) -> Result<AppConfig, String> {
-    let mut config: AppConfig = toml::from_str(raw).map_err(|e| format!("parse config: {e}"))?;
-    normalize_config_langs(&mut config);
-    Ok(config)
+    let config: AppConfig = toml::from_str(raw).map_err(|e| format!("parse config: {e}"))?;
+    Ok(normalize_config(config))
 }
 
 pub fn serialize_config(config: &AppConfig) -> Result<String, String> {
-    let mut normalized = config.clone();
-    normalize_config_langs(&mut normalized);
+    let normalized = normalize_config(config.clone());
     let body = toml::to_string_pretty(&normalized).map_err(|e| format!("serialize config: {e}"))?;
     Ok(format!(
         "# Look Translate portable config. Do not commit API keys.\n{body}"
@@ -480,6 +582,62 @@ actives = ["google_web", "microsoft_web", "google_web", "self_hosted"]
             ]
         );
         assert_eq!(parsed.engine.active, "google_web");
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_recovered() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("look-translate-corrupt-{nanos}"));
+        let paths = ConfigPaths {
+            config_path: data_dir.join(CONFIG_FILE_NAME),
+            data_dir: data_dir.clone(),
+        };
+        ensure_data_dir(&paths).unwrap();
+        fs::write(&paths.config_path, "[general\ntarget_lang = [broken").unwrap();
+
+        let (config, notice) = load_or_init_with_recovery(&paths).unwrap();
+        assert!(notice.is_some());
+        assert_eq!(config, AppConfig::default());
+        assert_eq!(load_from_path(&paths.config_path).unwrap(), AppConfig::default());
+        let backups = fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.toml.corrupt-")
+            })
+            .count();
+        assert_eq!(backups, 1);
+        assert!(data_dir.join("logs").join("config-recovery.log").is_file());
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn save_to_path_leaves_no_temp_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("look-translate-atomic-{nanos}"));
+        let paths = ConfigPaths {
+            config_path: data_dir.join(CONFIG_FILE_NAME),
+            data_dir: data_dir.clone(),
+        };
+        let config = AppConfig::default();
+        save_to_path(&paths.config_path, &config).unwrap();
+        assert_eq!(load_from_path(&paths.config_path).unwrap(), config);
+        let names: Vec<String> = fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![CONFIG_FILE_NAME.to_string()]);
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]

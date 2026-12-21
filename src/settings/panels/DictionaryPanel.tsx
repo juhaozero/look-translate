@@ -3,16 +3,35 @@ import { ToggleRow } from "../ui";
 import { describeDictPath, movePathToFront } from "../configUtils";
 import type { DictionaryPanelProps } from "./types";
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb < 10) return `${mb.toFixed(1)} MB`;
+  return `${Math.round(mb)} MB`;
+}
+
 export function DictionaryPanel({
   config,
   setConfig,
   paths,
   installingDict,
+  dictInstallProgress,
   loading,
   onInstallRecommendedDict,
+  onCancelInstallRecommendedDict,
   onPickDictionaryFile,
   onPickDictionaryFolder,
 }: DictionaryPanelProps) {
+  const installProgressPercent =
+    dictInstallProgress?.total && dictInstallProgress.total > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (dictInstallProgress.downloaded / dictInstallProgress.total) * 100,
+          ),
+        )
+      : null;
+
   return (
     <>
       <section className="settings-panel">
@@ -30,7 +49,7 @@ export function DictionaryPanel({
           }
         />
         <p className="settings-panel-foot">
-          仅短词查询：≤30 字符且 ≤3 个词，且无换行。只查列表第一本。
+          仅短词查询：≤30 字符且 ≤3 个词，且无换行。按列表顺序依次查询。
         </p>
       </section>
       <section className="settings-panel settings-panel-stack">
@@ -50,12 +69,36 @@ export function DictionaryPanel({
             onClick={() => void onInstallRecommendedDict()}
           >
             {installingDict
-              ? "下载安装中…"
+              ? installProgressPercent !== null
+                ? `下载中 ${installProgressPercent}%`
+                : dictInstallProgress
+                  ? `下载中 ${formatBytes(dictInstallProgress.downloaded)}`
+                  : "下载安装中…"
               : paths?.recommendedDictPresent
                 ? "重新绑定推荐词典"
                 : "安装 ECDICT 推荐词典"}
           </button>
+          {installingDict ? (
+            <button
+              type="button"
+              className="settings-btn"
+              onClick={() => void onCancelInstallRecommendedDict()}
+            >
+              取消下载
+            </button>
+          ) : null}
         </div>
+        {installingDict ? (
+          <p className="settings-panel-foot">
+            {dictInstallProgress
+              ? `已下载 ${formatBytes(dictInstallProgress.downloaded)}${
+                  dictInstallProgress.total
+                    ? ` / ${formatBytes(dictInstallProgress.total)}`
+                    : ""
+                }`
+              : "正在连接下载源…"}
+          </p>
+        ) : null}
         {paths?.recommendedDictPresent ? (
           <p className="settings-panel-foot">
             已检测到：<code>{paths.recommendedDictPath}</code>
@@ -69,7 +112,7 @@ export function DictionaryPanel({
           </span>
           {config.dictionary.paths.length > 0 ? (
             <span className="settings-stack-meta">
-              {config.dictionary.paths.length} 项 · 仅查第一本
+              {config.dictionary.paths.length} 项 · 按优先级依次查询
             </span>
           ) : null}
         </div>

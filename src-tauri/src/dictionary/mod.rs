@@ -5,6 +5,7 @@ mod install;
 mod mdict;
 mod short_word;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -13,8 +14,8 @@ use serde::Serialize;
 use crate::config::AppConfig;
 
 pub use install::{
-    install_recommended_dictionary, recommended_mdx_path, InstallRecommendedDictResult,
-    RECOMMENDED_DICT_REL_PATH,
+    ensure_recommended_path_first, install_recommended_dictionary, recommended_mdx_path,
+    DictionaryInstallState, InstallRecommendedDictResult, RECOMMENDED_DICT_REL_PATH,
 };
 pub use short_word::is_short_word;
 
@@ -84,20 +85,15 @@ pub fn display_name(path: &Path) -> String {
         .to_string()
 }
 
-struct OpenDict {
-    path: PathBuf,
-    provider: mdict::MdictProvider,
-}
-
-/// Keeps the first configured MDX open for repeated lookups.
+/// Keeps configured MDX files open for repeated lookups.
 pub struct DictionaryState {
-    open: Mutex<Option<OpenDict>>,
+    open: Mutex<HashMap<PathBuf, mdict::MdictProvider>>,
 }
 
 impl Default for DictionaryState {
     fn default() -> Self {
         Self {
-            open: Mutex::new(None),
+            open: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -105,10 +101,12 @@ impl Default for DictionaryState {
 impl DictionaryState {
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.open.lock() {
-            *guard = None;
+            guard.clear();
         }
     }
 
+    /// Query configured dictionaries in priority order, falling back when a
+    /// path is missing/unreadable or an entry is not found.
     pub fn lookup_for_config(
         &self,
         config: &AppConfig,
@@ -121,35 +119,67 @@ impl DictionaryState {
         if !is_short_word(word) {
             return Ok(None);
         }
-        let Some(raw_path) = config.dictionary.paths.first() else {
-            return Ok(None);
-        };
-        if raw_path.trim().is_empty() {
+        if config.dictionary.paths.iter().all(|p| p.trim().is_empty()) {
             return Ok(None);
         }
 
-        let mdx_path = resolve_mdx_path(raw_path, Some(data_dir))?;
         let mut guard = self
             .open
             .lock()
             .map_err(|_| "dictionary lock poisoned".to_string())?;
+        let mut seen = HashSet::new();
+        let mut queried_any = false;
+        let mut last_error: Option<String> = None;
 
-        let needs_open = guard
-            .as_ref()
-            .map(|d| d.path != mdx_path)
-            .unwrap_or(true);
-        if needs_open {
-            let provider = mdict::MdictProvider::open(&mdx_path)?;
-            *guard = Some(OpenDict {
-                path: mdx_path.clone(),
-                provider,
-            });
+        for raw_path in &config.dictionary.paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mdx_path = match resolve_mdx_path(trimmed, Some(data_dir)) {
+                Ok(path) => path,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+            if !seen.insert(mdx_path.clone()) {
+                continue;
+            }
+
+            if !guard.contains_key(&mdx_path) {
+                match mdict::MdictProvider::open(&mdx_path) {
+                    Ok(provider) => {
+                        guard.insert(mdx_path.clone(), provider);
+                    }
+                    Err(err) => {
+                        last_error = Some(err);
+                        continue;
+                    }
+                }
+            }
+
+            let lookup = match guard.get(&mdx_path) {
+                Some(provider) => provider.lookup(word),
+                None => continue,
+            };
+            match lookup {
+                Ok(Some(entry)) => return Ok(Some(entry)),
+                Ok(None) => queried_any = true,
+                Err(err) => last_error = Some(err),
+            }
         }
 
-        let open = guard
-            .as_ref()
-            .ok_or_else(|| "dictionary not loaded".to_string())?;
-        open.provider.lookup(word)
+        if let Some(err) = last_error {
+            if queried_any {
+                eprintln!("[look-translate] dictionary lookup warning: {err}");
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -193,6 +223,23 @@ mod tests {
         let resolved = resolve_mdx_path(dir.to_str().unwrap(), None).unwrap();
         assert_eq!(resolved, mdx);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_blank_and_invalid_paths() {
+        let state = DictionaryState::default();
+        let mut config = AppConfig::default();
+        config.dictionary.paths = vec!["   ".into()];
+        let blank = state
+            .lookup_for_config(&config, Path::new("."), "hello")
+            .unwrap();
+        assert!(blank.is_none());
+
+        config.dictionary.paths =
+            vec!["C:/definitely-missing-dict-xyz-one.mdx".into()];
+        assert!(state
+            .lookup_for_config(&config, Path::new("."), "hello")
+            .is_err());
     }
 
     #[test]

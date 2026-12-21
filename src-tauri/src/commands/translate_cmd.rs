@@ -72,10 +72,21 @@ pub async fn run_translate(
         let data_dir = app
             .try_state::<ConfigState>()
             .map(|state| state.paths.data_dir.clone());
-        app.try_state::<DictionaryState>().and_then(|state| {
-            let dir = data_dir?;
-            lookup_short_word(&state, &config, &dir, &req.text)
-        })
+        match data_dir {
+            Some(dir) => {
+                let dict_app = app.clone();
+                let dict_config = config.clone();
+                let lookup_text = req.text.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = dict_app.try_state::<DictionaryState>()?;
+                    lookup_short_word(&state, &dict_config, &dir, &lookup_text)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        }
     };
 
     let cache = app.try_state::<TranslationCacheState>();

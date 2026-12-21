@@ -100,30 +100,51 @@ pub fn cancel_ocr_select(app: AppHandle) -> Result<(), String> {
 /// - `system`: Windows.Media.Ocr + popup
 /// - `tesseract`: return PNG data URL for frontend WASM OCR
 #[tauri::command]
-pub fn confirm_ocr_region(
+pub async fn confirm_ocr_region(
     app: AppHandle,
     region: OcrRegionInput,
 ) -> Result<OcrConfirmResult, String> {
-    let session = app
-        .try_state::<OcrSessionState>()
-        .and_then(|state| state.take())
-        .ok_or_else(|| "OCR  OCR 热键".to_string())?;
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_ocr_region_blocking(&worker, region)
+    })
+    .await
+    .map_err(|e| format!("OCR 任务失败: {e}"))?
+}
 
-    // Keep the overlay visible while the webview runs Tesseract.js; hiding
-    // early looks like a silent exit and hides load/recognition errors.
-    if ocr_engine_is_tesseract(&app) {
-        let (pixels, w, h) = ocr::prepare_region_image(
-            &session,
-            region.left,
-            region.top,
-            region.width,
-            region.height,
-        )?;
+fn confirm_ocr_region_blocking(
+    app: &AppHandle,
+    region: OcrRegionInput,
+) -> Result<OcrConfirmResult, String> {
+    let missing = || "OCR 选区会话不存在，请重新按 OCR 热键".to_string();
+
+    // Keep the overlay and session alive while the webview runs Tesseract.js;
+    // hiding early looks like a silent exit, and dropping the session would
+    // make retries after a failed recognition impossible.
+    if ocr_engine_is_tesseract(app) {
+        let state = app.try_state::<OcrSessionState>().ok_or_else(missing)?;
+        let prepared = state
+            .with_session(|session| {
+                ocr::prepare_region_image(
+                    session,
+                    region.left,
+                    region.top,
+                    region.width,
+                    region.height,
+                )
+            })
+            .ok_or_else(missing)?;
+        let (pixels, w, h) = prepared?;
         let image_data_url = ocr::bgra_to_png_data_url(&pixels, w, h)?;
         return Ok(OcrConfirmResult::Tesseract { image_data_url });
     }
 
-    let _ = window_cmd::hide_ocr_select(&app);
+    let session = app
+        .try_state::<OcrSessionState>()
+        .and_then(|state| state.take())
+        .ok_or_else(missing)?;
+
+    let _ = window_cmd::hide_ocr_select(app);
     let payload = ocr::capture_ocr_payload_from_session(
         &session,
         region.left,
@@ -131,13 +152,16 @@ pub fn confirm_ocr_region(
         region.width,
         region.height,
     );
-    finish_capture(&app, payload);
+    finish_capture(app, payload);
     Ok(OcrConfirmResult::Done)
 }
 
 /// Submit text recognized by Tesseract.js (or any frontend OCR).
 #[tauri::command]
 pub fn submit_ocr_text(app: AppHandle, text: String) -> Result<(), String> {
+    if let Some(state) = app.try_state::<OcrSessionState>() {
+        state.clear();
+    }
     let _ = window_cmd::hide_ocr_select(&app);
     let payload = match crate::capture::normalize_captured_text(&text) {
         Ok(t) => CapturePayload::ok(t, "ocr"),

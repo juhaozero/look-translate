@@ -39,9 +39,13 @@ export function OcrSelectApp() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const confirming = useRef(false);
+  const tesseractBusyRef = useRef(false);
+  const attemptRef = useRef(0);
 
   const refreshHint = useCallback(async () => {
+    attemptRef.current += 1;
     confirming.current = false;
+    tesseractBusyRef.current = false;
     setBusy(false);
     setDrag(null);
     setStatus(null);
@@ -63,7 +67,15 @@ export function OcrSelectApp() {
   }, []);
 
   const cancel = useCallback(async () => {
-    if (confirming.current) return;
+    // System OCR is submitted while the Rust command runs; only the long
+    // frontend Tesseract step is cancellable.
+    if (confirming.current && !tesseractBusyRef.current) return;
+    attemptRef.current += 1;
+    confirming.current = false;
+    tesseractBusyRef.current = false;
+    setBusy(false);
+    setDrag(null);
+    setStatus(null);
     try {
       await invoke("cancel_ocr_select");
     } catch (err) {
@@ -78,6 +90,8 @@ export function OcrSelectApp() {
       return;
     }
     confirming.current = true;
+    tesseractBusyRef.current = false;
+    const attempt = ++attemptRef.current;
     setBusy(true);
     setStatus("识别中…");
     try {
@@ -92,6 +106,7 @@ export function OcrSelectApp() {
           height: Math.max(1, Math.round(region.height * scale)),
         },
       });
+      if (attempt !== attemptRef.current) return;
 
       switch (result.kind) {
         case "done":
@@ -103,10 +118,13 @@ export function OcrSelectApp() {
           if (!imageDataUrl) {
             throw new Error("未收到截图数据，请重试");
           }
+          tesseractBusyRef.current = true;
           setStatus("Tesseract 识别中…");
-          const text = await recognizeWithTesseract(imageDataUrl, (message) =>
-            setStatus(message),
-          );
+          const text = await recognizeWithTesseract(imageDataUrl, (message) => {
+            if (attempt === attemptRef.current) setStatus(message);
+          });
+          if (attempt !== attemptRef.current) return;
+          tesseractBusyRef.current = false;
           await invoke("submit_ocr_text", { text });
           break;
         }
@@ -116,8 +134,10 @@ export function OcrSelectApp() {
         }
       }
     } catch (err) {
+      if (attempt !== attemptRef.current) return;
       console.error(err);
       confirming.current = false;
+      tesseractBusyRef.current = false;
       setBusy(false);
       const message =
         err instanceof Error && err.message.trim()

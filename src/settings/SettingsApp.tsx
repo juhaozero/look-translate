@@ -35,6 +35,7 @@ import {
 } from "./icons";
 import {
   mergePath,
+  mergeRemoteConfig,
   normalizeConfig,
   serializeConfig,
   validateConfig,
@@ -86,6 +87,16 @@ function asNavId(value: string | null | undefined): NavId | null {
 
 const AUTO_SAVE_MS = 450;
 
+type DictInstallProgress = {
+  downloaded: number;
+  total: number | null;
+};
+
+type DictInstallProgressEvent = {
+  downloadedBytes: number;
+  totalBytes?: number | null;
+};
+
 export function SettingsApp() {
   const [nav, setNav] = useState<NavId>("general");
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -99,6 +110,9 @@ export function SettingsApp() {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [installingDict, setInstallingDict] = useState(false);
+  const [dictInstallProgress, setDictInstallProgress] =
+    useState<DictInstallProgress | null>(null);
+  const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
   const [editingEngine, setEditingEngine] = useState<string | null>(null);
   const [engineCatalog, setEngineCatalog] = useState<EngineListItem[] | null>(
     null,
@@ -110,6 +124,8 @@ export function SettingsApp() {
   const statusClearRef = useRef<number | null>(null);
   const configRef = useRef(config);
   configRef.current = config;
+  const savedSnapshotRef = useRef(savedSnapshot);
+  savedSnapshotRef.current = savedSnapshot;
 
   const dirty = useMemo(
     () => serializeConfig(config) !== savedSnapshot && savedSnapshot.length > 0,
@@ -149,16 +165,52 @@ export function SettingsApp() {
   function applyConfigFromDisk(next: AppConfig) {
     skipAutoSaveRef.current = true;
     const normalized = normalizeConfig(next);
+    const serialized = serializeConfig(normalized);
+    savedSnapshotRef.current = serialized;
+    setAutoSaveError(null);
     setConfig(normalized);
-    setSavedSnapshot(serializeConfig(normalized));
+    setSavedSnapshot(serialized);
     window.setTimeout(() => {
       skipAutoSaveRef.current = false;
     }, 0);
   }
 
+  /** Apply a config change pushed by the backend without losing local edits. */
+  function applyRemoteConfig(remote: AppConfig) {
+    const baseRaw = savedSnapshotRef.current;
+    const remoteNorm = normalizeConfig(remote);
+    const remoteSerialized = serializeConfig(remoteNorm);
+    if (!baseRaw) {
+      applyConfigFromDisk(remoteNorm);
+      return;
+    }
+    let base: AppConfig;
+    try {
+      base = JSON.parse(baseRaw) as AppConfig;
+    } catch {
+      applyConfigFromDisk(remoteNorm);
+      return;
+    }
+    savedSnapshotRef.current = remoteSerialized;
+    setSavedSnapshot(remoteSerialized);
+    setConfig((current) => {
+      const merged = mergeRemoteConfig(current, base, remoteNorm);
+      return serializeConfig(merged) === serializeConfig(current)
+        ? current
+        : merged;
+    });
+  }
+
   async function loadAll() {
     setLoading(true);
     setStatus(null);
+    void invoke<string | null>("take_startup_notice")
+      .then((notice) => {
+        if (notice) {
+          setStatus({ tone: "err", text: `配置恢复提示：${notice}` });
+        }
+      })
+      .catch((error) => console.error(error));
     try {
       const [appInfo, appPaths, appConfig, statusInfo] = await Promise.all([
         invoke<AppInfo>("get_app_info"),
@@ -228,6 +280,29 @@ export function SettingsApp() {
       } catch (error) {
         console.error(error);
       }
+
+      try {
+        unlistens.push(
+          await listen<AppConfig>("config-updated", (event) => {
+            applyRemoteConfig(event.payload);
+          }),
+        );
+      } catch (error) {
+        console.error(error);
+      }
+
+      try {
+        unlistens.push(
+          await listen<DictInstallProgressEvent>("dict-install-progress", (event) => {
+            setDictInstallProgress({
+              downloaded: event.payload.downloadedBytes,
+              total: event.payload.totalBytes ?? null,
+            });
+          }),
+        );
+      } catch (error) {
+        console.error(error);
+      }
     })();
 
     return () => {
@@ -260,28 +335,32 @@ export function SettingsApp() {
   }, [nav]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void (async () => {
       try {
         unlisten = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-          if (focused && nav === "hotkey") {
+          if (!focused) return;
+          if (nav === "hotkey") {
             void refreshHotkeyStatus();
           }
+          void invoke<AppConfig>("get_config")
+            .then((next) => {
+              if (!disposed) applyRemoteConfig(next);
+            })
+            .catch((error) => console.error(error));
         });
       } catch (error) {
         console.error(error);
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [nav]);
 
-  useEffect(() => {
-    if (loading || skipAutoSaveRef.current || !dirty) {
-      return;
-    }
-
+  function scheduleAutoSave() {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
@@ -289,7 +368,13 @@ export function SettingsApp() {
       saveTimerRef.current = null;
       void persistConfig(configRef.current, { silentOk: true });
     }, AUTO_SAVE_MS);
+  }
 
+  useEffect(() => {
+    if (loading || skipAutoSaveRef.current || !dirty) {
+      return;
+    }
+    scheduleAutoSave();
     return () => {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -304,21 +389,38 @@ export function SettingsApp() {
   ) {
     const validation = validateConfig(nextConfig);
     if (validation) {
+      setAutoSaveError(validation);
       setStatus({ tone: "err", text: validation });
       return false;
     }
 
     const seq = ++saveSeqRef.current;
     setSaving(true);
+    let previousEngine: string | null = null;
+    try {
+      const previous = JSON.parse(savedSnapshotRef.current) as AppConfig;
+      previousEngine = JSON.stringify(normalizeConfig(previous).engine);
+    } catch {
+      previousEngine = null;
+    }
     try {
       const payload = normalizeConfig(nextConfig);
-      await invoke<AppConfig>("save_config", { config: payload });
+      const saved = await invoke<AppConfig>("save_config", { config: payload });
       if (seq !== saveSeqRef.current) {
         return true;
       }
+      setAutoSaveError(null);
       skipAutoSaveRef.current = true;
-      setConfig(payload);
-      setSavedSnapshot(serializeConfig(payload));
+      const savedNorm = normalizeConfig(saved);
+      const savedSerialized = serializeConfig(savedNorm);
+      savedSnapshotRef.current = savedSerialized;
+      setConfig((current) => {
+        const merged = mergeRemoteConfig(current, payload, savedNorm);
+        return serializeConfig(merged) === serializeConfig(current)
+          ? current
+          : merged;
+      });
+      setSavedSnapshot(savedSerialized);
       window.setTimeout(() => {
         skipAutoSaveRef.current = false;
       }, 0);
@@ -331,12 +433,16 @@ export function SettingsApp() {
         // Hotkey refresh is best-effort after save.
       }
       if (options?.silentOk) {
-        showTransientOk("已自动保存");
+        const engineChanged =
+          previousEngine !== null &&
+          previousEngine !== JSON.stringify(savedNorm.engine);
+        showTransientOk(engineChanged ? "已自动保存，翻译缓存已清空" : "已自动保存");
       }
       return true;
     } catch (error) {
       console.error(error);
       if (seq === saveSeqRef.current) {
+        setAutoSaveError(String(error));
         setStatus({ tone: "err", text: String(error) });
       }
       return false;
@@ -410,12 +516,13 @@ export function SettingsApp() {
   async function installRecommendedDict() {
     if (installingDict) return;
     setInstallingDict(true);
+    setDictInstallProgress(null);
     setStatus(null);
     try {
       const result = await invoke<InstallRecommendedDictResult>(
         "install_recommended_dict",
       );
-      applyConfigFromDisk(result.config);
+      applyRemoteConfig(result.config);
       const appPaths = await invoke<AppPaths>("get_app_paths");
       setPaths(appPaths);
       const msg =
@@ -425,12 +532,27 @@ export function SettingsApp() {
       setStatus({ tone: "ok", text: msg });
     } catch (error) {
       console.error(error);
-      setStatus({
-        tone: "err",
-        text: `安装推荐词典失败：${String(error)}`,
-      });
+      const message = String(error);
+      if (message.includes("已取消")) {
+        setStatus({ tone: "ok", text: "已取消词典下载" });
+      } else {
+        setStatus({
+          tone: "err",
+          text: `安装推荐词典失败：${message}`,
+        });
+      }
     } finally {
       setInstallingDict(false);
+      setDictInstallProgress(null);
+    }
+  }
+
+  async function cancelInstallRecommendedDict() {
+    try {
+      await invoke("cancel_install_recommended_dict");
+    } catch (error) {
+      console.error(error);
+      setStatus({ tone: "err", text: String(error) });
     }
   }
 
@@ -440,11 +562,59 @@ export function SettingsApp() {
       await invoke("open_config_file");
       setStatus({
         tone: "ok",
-        text: "已用系统默认程序打开 config.toml；改完后点「重新加载配置」。",
+        text: "已用系统默认程序打开 config.toml；改完后点「重新加载」。",
       });
     } catch (error) {
       console.error(error);
       setStatus({ tone: "err", text: String(error) });
+    }
+  }
+
+  async function reloadConfig() {
+    setStatus(null);
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveSeqRef.current += 1;
+    let previousEngine: string | null = null;
+    try {
+      previousEngine = JSON.stringify(
+        normalizeConfig(JSON.parse(savedSnapshotRef.current) as AppConfig).engine,
+      );
+    } catch {
+      previousEngine = null;
+    }
+    try {
+      const next = await invoke<AppConfig>("reload_config");
+      const nextNorm = normalizeConfig(next);
+      const engineChanged =
+        previousEngine !== null &&
+        previousEngine !== JSON.stringify(nextNorm.engine);
+      applyConfigFromDisk(nextNorm);
+      setSaving(false);
+      try {
+        const statusInfo = await invoke<HotkeyStatus>("get_hotkey_status");
+        setHotkeyStatus(statusInfo);
+      } catch (error) {
+        console.error(error);
+      }
+      showTransientOk(
+        engineChanged ? "已重新加载配置，翻译缓存已清空" : "已重新加载配置",
+      );
+    } catch (error) {
+      console.error(error);
+      setSaving(false);
+      setStatus({ tone: "err", text: String(error) });
+      // Reload failed after we cancelled the pending autosave timer; make sure
+      // any unsaved local edits still get persisted.
+      if (
+        savedSnapshotRef.current.length > 0 &&
+        serializeConfig(configRef.current) !== savedSnapshotRef.current &&
+        saveTimerRef.current === null
+      ) {
+        scheduleAutoSave();
+      }
     }
   }
 
@@ -591,8 +761,23 @@ export function SettingsApp() {
             <h1>{PAGE_TITLE[nav]}</h1>
             {nav === "about" ? null : loading ? (
               <p className="settings-subtle">加载中…</p>
-            ) : saving || dirty ? (
+            ) : saving ? (
               <p className="settings-subtle">自动保存中…</p>
+            ) : autoSaveError && dirty ? (
+              <p className="settings-subtle settings-subtle-warn">
+                保存失败：{autoSaveError}{" "}
+                <button
+                  type="button"
+                  className="settings-inline-retry"
+                  onClick={() =>
+                    void persistConfig(configRef.current, { silentOk: true })
+                  }
+                >
+                  重试
+                </button>
+              </p>
+            ) : dirty ? (
+              <p className="settings-subtle">等待自动保存…</p>
             ) : (
               <p className="settings-subtle">更改后自动保存</p>
             )}
@@ -643,8 +828,10 @@ export function SettingsApp() {
               setConfig={setConfig}
               paths={paths}
               installingDict={installingDict}
+              dictInstallProgress={dictInstallProgress}
               loading={loading}
               onInstallRecommendedDict={installRecommendedDict}
+              onCancelInstallRecommendedDict={cancelInstallRecommendedDict}
               onPickDictionaryFile={pickDictionaryFile}
               onPickDictionaryFolder={pickDictionaryFolder}
             />
@@ -657,6 +844,7 @@ export function SettingsApp() {
               onOpenExternalUrl={openExternalUrl}
               onOpenLogDir={openLogDir}
               onOpenConfigFile={openConfigFile}
+              onReloadConfig={reloadConfig}
               onOpenDataDir={openDataDir}
             />
           ) : null}

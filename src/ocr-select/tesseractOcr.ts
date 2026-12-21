@@ -1,6 +1,8 @@
 import { createWorker, type Worker } from "tesseract.js";
 
 let workerPromise: Promise<Worker> | null = null;
+let statusListener: ((message: string) => void) | undefined;
+let recognitionQueue: Promise<void> = Promise.resolve();
 
 /**
  * Serve worker/core from the same origin (Vite/Tauri), not jsDelivr.
@@ -37,12 +39,10 @@ async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   return new Blob([decodeURIComponent(payload)], { type: mime });
 }
 
-async function getWorker(
-  onStatus?: (message: string) => void,
-): Promise<Worker> {
+async function getWorker(): Promise<Worker> {
   if (!workerPromise) {
     workerPromise = (async () => {
-      onStatus?.("加载 Tesseract 引擎…");
+      statusListener?.("加载 Tesseract 引擎…");
       const worker = await createWorker("eng+chi_sim", 1, {
         workerPath: tesseractAsset("worker.min.js"),
         // Directory URL: tesseract.js picks simd/lstm wasm.js under it.
@@ -50,17 +50,17 @@ async function getWorker(
         workerBlobURL: false,
         logger: (message) => {
           if (message.status === "loading tesseract core") {
-            onStatus?.("加载识别核心…");
+            statusListener?.("加载识别核心…");
           } else if (message.status === "loading language traineddata") {
-            onStatus?.("下载语言模型（首次较慢）…");
+            statusListener?.("下载语言模型（首次较慢）…");
           } else if (message.status === "initializing api") {
-            onStatus?.("初始化识别引擎…");
+            statusListener?.("初始化识别引擎…");
           } else if (message.status === "recognizing text") {
             const progress =
               typeof message.progress === "number"
                 ? ` ${Math.round(message.progress * 100)}%`
                 : "";
-            onStatus?.(`识别中${progress}…`);
+            statusListener?.(`识别中${progress}…`);
           }
         },
       });
@@ -95,15 +95,33 @@ export async function recognizeWithTesseract(
   imageDataUrl: string,
   onStatus?: (message: string) => void,
 ): Promise<string> {
+  const run = async (): Promise<string> => {
+    statusListener = onStatus;
+    try {
+      const worker = await getWorker();
+      statusListener?.("识别中…");
+      // Pass Blob instead of data URL — tesseract.js setImage assumes array-like
+      // bytes; the data-URL path can leave a string and throw
+      // `slice(...).join is not a function` in WebView.
+      const blob = await dataUrlToBlob(imageDataUrl);
+      const result = await worker.recognize(blob);
+      return result.data.text ?? "";
+    } finally {
+      if (statusListener === onStatus) {
+        statusListener = undefined;
+      }
+    }
+  };
+
+  // Serialize recognition calls so a cancelled background job cannot emit
+  // progress into a newer overlay/attempt.
+  const task = recognitionQueue.then(run, run);
+  recognitionQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
   try {
-    const worker = await getWorker(onStatus);
-    onStatus?.("识别中…");
-    // Pass Blob instead of data URL — tesseract.js setImage assumes array-like
-    // bytes; the data-URL path can leave a string and throw
-    // `slice(...).join is not a function` in WebView.
-    const blob = await dataUrlToBlob(imageDataUrl);
-    const result = await worker.recognize(blob);
-    return result.data.text ?? "";
+    return await task;
   } catch (err) {
     throw new Error(formatTesseractError(err));
   }

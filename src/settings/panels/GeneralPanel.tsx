@@ -11,11 +11,6 @@ export function GeneralPanel({
     <>
       <section className="settings-panel">
         <ToggleRow
-          label="启用全局热键"
-          checked={config.general.hotkey_enabled}
-          onChange={(checked) => updateGeneral("hotkey_enabled", checked)}
-        />
-        <ToggleRow
           label="开机自启"
           checked={config.general.launch_at_startup}
           onChange={(checked) => updateGeneral("launch_at_startup", checked)}

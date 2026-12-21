@@ -1,10 +1,15 @@
 import type { AboutPanelProps } from "./types";
 import "./about.css";
 
-export function AboutPanel({ info, paths, onOpenExternalUrl, onOpenLogDir, onOpenConfigFile, onOpenDataDir }: AboutPanelProps) {
-  const resources = [
+export function AboutPanel({ info, paths, onOpenExternalUrl, onOpenLogDir, onOpenConfigFile, onReloadConfig, onOpenDataDir }: AboutPanelProps) {
+  const resources: Array<{
+    label: string;
+    path?: string;
+    action: () => void;
+    reload?: () => void;
+  }> = [
     { label: "日志目录", path: paths?.logDir, action: onOpenLogDir },
-    { label: "配置文件", path: paths?.configPath, action: onOpenConfigFile },
+    { label: "配置文件", path: paths?.configPath, action: onOpenConfigFile, reload: onReloadConfig },
     { label: "数据目录", path: paths?.dataDir, action: onOpenDataDir },
   ];
 
@@ -46,7 +51,12 @@ export function AboutPanel({ info, paths, onOpenExternalUrl, onOpenLogDir, onOpe
           {resources.map((resource) => (
             <div className="about-resource-row" key={resource.label}>
               <div><span>{resource.label}</span><code>{resource.path ?? "正在读取路径…"}</code></div>
-              <button type="button" onClick={() => void resource.action()} aria-label={`打开${resource.label}`}>打开</button>
+              <div className="about-resource-actions">
+                <button type="button" onClick={() => void resource.action()} aria-label={`打开${resource.label}`}>打开</button>
+                {resource.reload ? (
+                  <button type="button" onClick={() => void resource.reload?.()} aria-label="重新加载配置">重新加载</button>
+                ) : null}
+              </div>
             </div>
           ))}
         </div>

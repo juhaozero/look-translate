@@ -5,6 +5,7 @@
 
 use std::str::FromStr;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -82,43 +83,221 @@ pub fn validate_shortcut(raw: &str) -> Result<Shortcut, String> {
     if trimmed.is_empty() {
         return Err("热键不能为空".into());
     }
-    Shortcut::from_str(trimmed).map_err(|e| format!("无效热键 `{trimmed}`: {e}"))
+    let shortcut = Shortcut::from_str(trimmed).map_err(|e| format!("无效热键 `{trimmed}`: {e}"))?;
+    if shortcut.mods.is_empty() {
+        return Err(format!(
+            "无效热键 `{trimmed}`: 需包含 Ctrl / Alt / Shift / Super 中的至少一个修饰键"
+        ));
+    }
+    Ok(shortcut)
 }
 
-/// Unregister all shortcuts, then register translate + OCR hotkeys when enabled.
-pub fn apply(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
-    let (translate, ocr, input) = validate_hotkeys(config)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingKind {
+    Translate,
+    Ocr,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HotkeyBindings {
+    translate: Option<Shortcut>,
+    ocr: Option<Shortcut>,
+    input: Option<Shortcut>,
+}
+
+impl HotkeyBindings {
+    fn from_config(config: &AppConfig) -> Result<Self, String> {
+        let (translate, ocr, input) = validate_hotkeys(config)?;
+        if !config.general.hotkey_enabled {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            translate: Some(translate),
+            ocr,
+            input: Some(input),
+        })
+    }
+
+    fn entries(self) -> Vec<(BindingKind, Shortcut)> {
+        let mut out = Vec::new();
+        if let Some(shortcut) = self.translate {
+            out.push((BindingKind::Translate, shortcut));
+        }
+        if let Some(shortcut) = self.ocr {
+            out.push((BindingKind::Ocr, shortcut));
+        }
+        if let Some(shortcut) = self.input {
+            out.push((BindingKind::Input, shortcut));
+        }
+        out
+    }
+
+    fn get(self, kind: BindingKind) -> Option<Shortcut> {
+        match kind {
+            BindingKind::Translate => self.translate,
+            BindingKind::Ocr => self.ocr,
+            BindingKind::Input => self.input,
+        }
+    }
+
+    fn set(&mut self, kind: BindingKind, shortcut: Option<Shortcut>) {
+        match kind {
+            BindingKind::Translate => self.translate = shortcut,
+            BindingKind::Ocr => self.ocr = shortcut,
+            BindingKind::Input => self.input = shortcut,
+        }
+    }
+}
+
+/// Last successfully applied shortcuts, used to roll back failed updates.
+#[derive(Default)]
+pub struct HotkeyRegistryState {
+    inner: Mutex<HotkeyBindings>,
+}
+
+struct HotkeyLabels {
+    translate: String,
+    ocr: String,
+    input: String,
+}
+
+impl HotkeyLabels {
+    fn from_config(config: &AppConfig) -> Self {
+        Self {
+            translate: config.general.hotkey_translate.trim().to_string(),
+            ocr: config.general.hotkey_ocr.trim().to_string(),
+            input: config.general.hotkey_input.trim().to_string(),
+        }
+    }
+
+    fn get(&self, kind: BindingKind) -> &str {
+        match kind {
+            BindingKind::Translate => &self.translate,
+            BindingKind::Ocr => &self.ocr,
+            BindingKind::Input => &self.input,
+        }
+    }
+}
+
+fn register_binding(
+    app: &AppHandle,
+    kind: BindingKind,
+    shortcut: Shortcut,
+    label: Option<&str>,
+) -> Result<(), String> {
     let gs = app.global_shortcut();
-    gs.unregister_all()
-        .map_err(|e| format!("unregister hotkeys: {e}"))?;
+    let error = |e: tauri_plugin_global_shortcut::Error| {
+        let name = match kind {
+            BindingKind::Translate => "划词",
+            BindingKind::Ocr => "OCR",
+            BindingKind::Input => "输入翻译",
+        };
+        match label {
+            Some(raw) if !raw.is_empty() => {
+                format!("注册{name}热键 `{raw}` 失败（可能被占用）: {e}")
+            }
+            _ => format!("恢复{name}热键失败: {e}"),
+        }
+    };
+    let result = match kind {
+        BindingKind::Translate => {
+            gs.on_shortcut(shortcut, on_release(capture_cmd::run_capture_and_show_popup))
+        }
+        BindingKind::Ocr => gs.on_shortcut(shortcut, on_release(capture_cmd::run_ocr_and_show_popup)),
+        BindingKind::Input => gs.on_shortcut(shortcut, on_release(show_input_popup)),
+    };
+    result.map_err(error)
+}
 
-    if !config.general.hotkey_enabled {
-        return Ok(());
+/// Swap from `old` to `desired` bindings; on failure restore `old` and report
+/// the actual resulting bindings.
+fn apply_bindings(
+    app: &AppHandle,
+    old: HotkeyBindings,
+    desired: HotkeyBindings,
+    labels: &HotkeyLabels,
+) -> (HotkeyBindings, Result<(), String>) {
+    let gs = app.global_shortcut();
+    let mut actual = old;
+    let mut removed: Vec<(BindingKind, Shortcut)> = Vec::new();
+
+    for (kind, shortcut) in old.entries() {
+        if desired.get(kind) == Some(shortcut) {
+            continue;
+        }
+        if gs.is_registered(shortcut) {
+            if let Err(err) = gs.unregister(shortcut) {
+                for (rk, rs) in removed.iter().rev() {
+                    match register_binding(app, *rk, *rs, None) {
+                        Ok(()) => actual.set(*rk, Some(*rs)),
+                        Err(rollback_err) => {
+                            eprintln!("[look-translate] hotkey rollback failed: {rollback_err}");
+                            actual.set(*rk, None);
+                        }
+                    }
+                }
+                return (actual, Err(format!("更新热键失败: {err}")));
+            }
+        }
+        actual.set(kind, None);
+        removed.push((kind, shortcut));
     }
 
-    let translate_raw = config.general.hotkey_translate.trim().to_string();
-    let ocr_raw = config.general.hotkey_ocr.trim().to_string();
-
-    gs.on_shortcut(
-        translate,
-        on_release(capture_cmd::run_capture_and_show_popup),
-    )
-    .map_err(|e| format!("注册划词热键 `{translate_raw}` 失败（可能被占用）: {e}"))?;
-
-    if let Some(ocr) = ocr {
-        gs.on_shortcut(ocr, on_release(capture_cmd::run_ocr_and_show_popup))
-            .map_err(|e| format!("注册 OCR 热键 `{ocr_raw}` 失败（可能被占用）: {e}"))?;
+    let mut added: Vec<(BindingKind, Shortcut)> = Vec::new();
+    for (kind, shortcut) in desired.entries() {
+        if old.get(kind) == Some(shortcut) {
+            continue;
+        }
+        match register_binding(app, kind, shortcut, Some(labels.get(kind))) {
+            Ok(()) => {
+                actual.set(kind, Some(shortcut));
+                added.push((kind, shortcut));
+            }
+            Err(err) => {
+                for (ak, ash) in added.iter().rev() {
+                    if gs.is_registered(*ash) {
+                        let _ = gs.unregister(*ash);
+                    }
+                    actual.set(*ak, None);
+                }
+                for (rk, rsh) in removed.iter().rev() {
+                    match register_binding(app, *rk, *rsh, None) {
+                        Ok(()) => actual.set(*rk, Some(*rsh)),
+                        Err(rollback_err) => {
+                            eprintln!("[look-translate] hotkey rollback failed: {rollback_err}");
+                            actual.set(*rk, None);
+                        }
+                    }
+                }
+                return (actual, Err(err));
+            }
+        }
     }
 
-    gs.on_shortcut(input, on_release(show_input_popup))
-        .map_err(|e| format!("注册输入翻译热键失败（可能被占用）: {e}"))?;
+    (actual, Ok(()))
+}
 
-    // Settings may have queried status before registration finished.
+/// Transactionally switch registered shortcuts to match `config`.
+/// On registration failure the previous registrations are restored.
+pub fn apply(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let desired = HotkeyBindings::from_config(config)?;
+    let labels = HotkeyLabels::from_config(config);
+    let state = app.state::<HotkeyRegistryState>();
+    let mut guard = state
+        .inner
+        .lock()
+        .map_err(|_| "hotkey registry lock poisoned".to_string())?;
+    let old = *guard;
+    let (actual, result) = apply_bindings(app, old, desired, &labels);
+    *guard = actual;
+    result
+}
+
+pub fn emit_status(app: &AppHandle) {
     if let Ok(snapshot) = status(app) {
         let _ = app.emit("hotkeys-updated", &snapshot);
     }
-
-    Ok(())
 }
 
 /// Parse before changing registrations, including aliases such as Ctrl/Control.
@@ -221,5 +400,8 @@ mod tests {
         assert!(validate_shortcut("").is_err());
         assert!(validate_shortcut("NotAKey").is_err());
         assert!(validate_shortcut("Ctrl+Shift+D+A").is_err());
+        assert!(validate_shortcut("A").is_err());
+        assert!(validate_shortcut("1").is_err());
+        assert!(validate_shortcut("Ctrl+D").is_ok());
     }
 }

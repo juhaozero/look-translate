@@ -14,7 +14,6 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::config::AppConfig;
 use crate::lang::normalize_lang_code;
 
 use super::{credentials::BuiltinCredentials, TranslationRequest, TranslationResult, Translator};
@@ -43,9 +42,6 @@ impl CloudflareTranslator {
         })
     }
 
-    pub fn from_config(config: &AppConfig, client: Client) -> Result<Self, String> {
-        Self::from_credentials(&BuiltinCredentials::from_engine_config(&config.engine), client)
-    }
 }
 
 #[async_trait]

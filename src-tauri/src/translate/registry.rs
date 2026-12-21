@@ -84,13 +84,6 @@ pub const BUILTIN_ENGINES: &[BuiltinEngineMeta] = &[
     },
 ];
 
-pub fn builtin_meta(id: &str) -> Option<&'static BuiltinEngineMeta> {
-    let trimmed = id.trim();
-    BUILTIN_ENGINES
-        .iter()
-        .find(|meta| meta.id.eq_ignore_ascii_case(trimmed))
-}
-
 /// One row in the settings / popup engine catalog.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

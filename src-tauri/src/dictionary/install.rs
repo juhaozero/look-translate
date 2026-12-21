@@ -3,10 +3,13 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use futures::StreamExt;
 use serde::Serialize;
 
-use crate::config::{save_to_path, AppConfig, ConfigPaths};
+use crate::config::{AppConfig, ConfigPaths};
 
 /// Relative path stored in `dictionary.paths` (resolved against `data/`).
 pub const RECOMMENDED_DICT_REL_PATH: &str = "dicts/ecdict.mdx";
@@ -32,11 +35,55 @@ pub fn recommended_mdx_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DICTS_DIR_NAME).join(RECOMMENDED_MDX_FILE)
 }
 
-pub async fn install_recommended_dictionary(
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallRecommendedDictOutcome {
+    pub status: String,
+    pub absolute_path: String,
+}
+
+/// Shared state for the one-at-a-time recommended dictionary install task.
+#[derive(Default)]
+pub struct DictionaryInstallState {
+    installing: AtomicBool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl DictionaryInstallState {
+    pub fn begin(&self) -> bool {
+        if self.installing.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        true
+    }
+
+    pub fn finish(&self) {
+        self.installing.store(false, Ordering::SeqCst);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
+/// Download/extract the recommended dictionary files only.
+/// Config merging is done by the caller under the config mutation lock so
+/// concurrent settings edits made during the download are not overwritten.
+pub async fn install_recommended_dictionary<F, C>(
     paths: &ConfigPaths,
-    mut config: AppConfig,
     follow_system_proxy: bool,
-) -> Result<InstallRecommendedDictResult, String> {
+    mut on_progress: F,
+    is_cancelled: C,
+) -> Result<InstallRecommendedDictOutcome, String>
+where
+    F: FnMut(u64, Option<u64>),
+    C: Fn() -> bool,
+{
     crate::config::ensure_data_dir(paths)?;
     let dest = recommended_mdx_path(&paths.data_dir);
     let absolute_path = dest.to_string_lossy().into_owned();
@@ -44,27 +91,27 @@ pub async fn install_recommended_dictionary(
     let status = if dest.is_file() {
         "already_present".to_string()
     } else {
-        download_and_extract(paths, follow_system_proxy, &dest).await?;
+        download_and_extract(
+            paths,
+            follow_system_proxy,
+            &dest,
+            &mut on_progress,
+            &is_cancelled,
+        )
+        .await?;
         if !dest.is_file() {
             return Err("安装后未找到词典文件".into());
         }
         "installed".to_string()
     };
 
-    config.dictionary.enabled = true;
-    ensure_recommended_path_first(&mut config);
-    save_to_path(&paths.config_path, &config)?;
-    let saved = crate::config::load_from_path(&paths.config_path)?;
-
-    Ok(InstallRecommendedDictResult {
+    Ok(InstallRecommendedDictOutcome {
         status,
-        relative_path: RECOMMENDED_DICT_REL_PATH.to_string(),
         absolute_path,
-        config: saved,
     })
 }
 
-fn ensure_recommended_path_first(config: &mut AppConfig) {
+pub fn ensure_recommended_path_first(config: &mut AppConfig) {
     let recommended = RECOMMENDED_DICT_REL_PATH.to_string();
     config
         .dictionary
@@ -73,11 +120,17 @@ fn ensure_recommended_path_first(config: &mut AppConfig) {
     config.dictionary.paths.insert(0, recommended);
 }
 
-async fn download_and_extract(
+async fn download_and_extract<F, C>(
     paths: &ConfigPaths,
     follow_system_proxy: bool,
     dest_mdx: &Path,
-) -> Result<(), String> {
+    on_progress: &mut F,
+    is_cancelled: &C,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+    C: Fn() -> bool,
+{
     let tmp_dir = paths.data_dir.join(DICTS_DIR_NAME).join(".tmp");
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("创建临时目录失败: {e}"))?;
@@ -88,9 +141,21 @@ async fn download_and_extract(
         let _ = fs::remove_dir_all(tmp_dir);
     };
 
-    if let Err(err) = download_zip(&zip_path, follow_system_proxy).await {
+    if let Err(err) = download_zip(
+        &zip_path,
+        follow_system_proxy,
+        on_progress,
+        is_cancelled,
+    )
+    .await
+    {
         cleanup(&zip_path, &tmp_dir);
         return Err(err);
+    }
+
+    if is_cancelled() {
+        cleanup(&zip_path, &tmp_dir);
+        return Err("已取消下载".into());
     }
 
     if let Err(err) = extract_first_mdx(&zip_path, dest_mdx) {
@@ -103,7 +168,16 @@ async fn download_and_extract(
     Ok(())
 }
 
-async fn download_zip(zip_path: &Path, follow_system_proxy: bool) -> Result<(), String> {
+async fn download_zip<F, C>(
+    zip_path: &Path,
+    follow_system_proxy: bool,
+    on_progress: &mut F,
+    is_cancelled: &C,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+    C: Fn() -> bool,
+{
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
         .user_agent(concat!("look-translate/", env!("CARGO_PKG_VERSION")));
@@ -114,6 +188,9 @@ async fn download_zip(zip_path: &Path, follow_system_proxy: bool) -> Result<(), 
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
+    if is_cancelled() {
+        return Err("已取消下载".into());
+    }
     let response = client
         .get(DOWNLOAD_URL)
         .send()
@@ -125,22 +202,30 @@ async fn download_zip(zip_path: &Path, follow_system_proxy: bool) -> Result<(), 
             response.status().as_u16()
         ));
     }
-
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("读取下载内容失败: {e}"))?;
-    if bytes.len() < 1024 {
-        return Err("下载内容过小，可能不是有效的词典压缩包".into());
-    }
+    let total = response.content_length();
 
     if let Some(parent) = zip_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败: {e}"))?;
     }
     let mut file =
         File::create(zip_path).map_err(|e| format!("写入下载文件失败: {e}"))?;
-    file.write_all(&bytes)
+    let mut downloaded: u64 = 0;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if is_cancelled() {
+            return Err("已取消下载".into());
+        }
+        let chunk = chunk.map_err(|e| format!("读取下载内容失败: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入下载文件失败: {e}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        on_progress(downloaded, total);
+    }
+    file.flush()
         .map_err(|e| format!("写入下载文件失败: {e}"))?;
+    if downloaded < 1024 {
+        return Err("下载内容过小，可能不是有效的词典压缩包".into());
+    }
     Ok(())
 }
 
@@ -201,5 +286,20 @@ mod tests {
             config.dictionary.paths,
             vec![RECOMMENDED_DICT_REL_PATH.to_string(), "D:/other.mdx".into()]
         );
+    }
+
+    #[test]
+    fn install_state_prevents_concurrent_and_resets_cancel() {
+        let state = DictionaryInstallState::default();
+        assert!(state.begin());
+        assert!(!state.begin());
+        let token = state.cancel_token();
+        assert!(!token.load(Ordering::SeqCst));
+        state.request_cancel();
+        assert!(token.load(Ordering::SeqCst));
+        state.finish();
+        assert!(state.begin());
+        assert!(!token.load(Ordering::SeqCst));
+        state.finish();
     }
 }

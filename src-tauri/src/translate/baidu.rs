@@ -7,7 +7,6 @@ use md5::{Digest, Md5};
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::config::AppConfig;
 use crate::lang::{from_baidu_lang, normalize_lang_code, to_baidu_lang};
 
 use super::{credentials::BuiltinCredentials, TranslationRequest, TranslationResult, Translator};
@@ -37,9 +36,6 @@ impl BaiduTranslator {
         })
     }
 
-    pub fn from_config(config: &AppConfig, client: Client) -> Result<Self, String> {
-        Self::from_credentials(&BuiltinCredentials::from_engine_config(&config.engine), client)
-    }
 }
 
 #[async_trait]

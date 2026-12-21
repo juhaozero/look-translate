@@ -51,6 +51,7 @@
 .about-resource-list { padding: 0 16px 6px; }
 .about-resource-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid var(--about-rule); }
 .about-resource-row > div { min-width: 0; }
+.about-resource-actions { display: flex; align-items: center; gap: 8px; }
 .about-resource-row span { font-size: 12px; color: var(--about-muted); }
 .about-resource-row code { display: block; margin-top: 4px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .about-resource-row button { border: 1px solid var(--about-rule); border-radius: 8px; padding: 6px 12px; background: var(--about-paper); color: var(--about-accent); font: inherit; font-size: 12px; }
